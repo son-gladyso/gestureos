@@ -1239,25 +1239,21 @@
     if (elPCount) elPCount.textContent = `P: ${particles.length} | S: ${S.count}`;
   }
 
-  function onResults(results) {
-    const hands = results.multiHandLandmarks;
-    if (!hands || hands.length === 0) {
-      handVisible = false;
-      if (mode !== 'idle') {
-        mode = 'idle';
-        onModeChange('idle');
-      }
-      setStatus(STATUS_SCANNING);
-      return;
+  function resetTracking() {
+    handVisible = false;
+    pendingMode = 'idle';
+    modeHoldTimer = 0;
+    if (mode !== 'idle') {
+      mode = 'idle';
+      onModeChange('idle');
     }
+  }
 
-    const lm = hands[0];
+  function onResults(results) {
+    if (cleanedUp || !pageVisible) return;
+    const lm = results?.multiHandLandmarks?.[0];
     if (!isValidLandmarks(lm)) {
-      handVisible = false;
-      if (mode !== 'idle') {
-        mode = 'idle';
-        onModeChange('idle');
-      }
+      resetTracking();
       setStatus(STATUS_SCANNING);
       return;
     }
@@ -1292,6 +1288,7 @@
 
   function onVisibilityChange() {
     pageVisible = !document.hidden;
+    if (!pageVisible) resetTracking();
     if (!mediaReady) return;
     if (!pageVisible) {
       setStatus(STATUS_PAUSED);
@@ -1332,6 +1329,7 @@
 
       mediaHands.onResults(onResults);
     } catch (handInitErr) {
+      cleanup();
       console.error('[GestureOS] Hands model init failed:', handInitErr);
       showError(
         'Hand tracking model failed to initialize. Try refreshing or using a different browser.'
@@ -1343,7 +1341,7 @@
     let inferErrors = 0;
     const MAX_INFER_ERRORS = 10;
 
-    mediaCamera = new Camera(video, {
+    const cameraOptions = {
       onFrame: async () => {
         if (!pageVisible) return;
         if (!mediaHands) return;
@@ -1370,15 +1368,28 @@
       },
       width: CAMERA_WIDTH,
       height: CAMERA_HEIGHT,
-    });
+    };
 
+    let camera;
     try {
-      await mediaCamera.start();
+      camera = new Camera(video, cameraOptions);
+      mediaCamera = camera;
+      await camera.start();
+      // Permission may arrive after pagehide, when cleanup has already run.
+      if (cleanedUp) {
+        stopCamera(camera);
+        return;
+      }
       mediaReady = true;
-      setStatus(STATUS_ONLINE);
+      setStatus(pageVisible ? STATUS_ONLINE : STATUS_PAUSED);
       elLoader?.classList.add('hidden');
     } catch (err) {
       console.error(err);
+      if (cleanedUp) {
+        stopCamera(camera);
+        return;
+      }
+      cleanup();
       const msg = getCameraErrorMessage(err);
       showError(msg);
       elLoader?.classList.add('hidden');
@@ -1402,27 +1413,36 @@
     window.removeEventListener('error', onWindowError);
     window.removeEventListener('unhandledrejection', onUnhandledRejection);
 
+    stopCamera(mediaCamera);
     try {
-      mediaCamera?.stop?.();
+      Promise.resolve(mediaHands?.close?.()).catch(warnClose);
     } catch (err) {
-      console.warn('[GestureOS] Failed to stop camera instance:', err);
-    }
-
-    try {
-      mediaHands?.close?.();
-    } catch (err) {
-      console.warn('[GestureOS] Failed to close hands instance:', err);
+      warnClose(err);
     }
     mediaCamera = null;
     mediaHands = null;
+  }
 
+  function warnClose(err) {
+    console.warn('[GestureOS] Failed to release media:', err);
+  }
+
+  function stopCamera(camera) {
     const stream = video.srcObject;
-    if (stream && typeof stream.getTracks === 'function') {
-      stream.getTracks().forEach((track) => track.stop());
+    try {
+      Promise.resolve(camera?.stop?.()).catch(warnClose);
+    } catch (err) {
+      warnClose(err);
+    }
+    for (const track of stream?.getTracks?.() ?? []) {
+      if (track.readyState !== 'ended') track.stop();
     }
     video.srcObject = null;
   }
-  window.addEventListener('beforeunload', cleanup, { once: true });
+
+  window.addEventListener('pageshow', (event) => {
+    if (event.persisted && cleanedUp) window.location.reload();
+  });
   window.addEventListener('pagehide', cleanup, { once: true });
 
   document.addEventListener('visibilitychange', onVisibilityChange);
