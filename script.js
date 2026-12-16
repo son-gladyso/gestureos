@@ -118,11 +118,13 @@
   let fpsValue = 60;
 
   let inferBusy = false;
+  let discardFrame = false;
   let lastInferAt = 0;
   let pageVisible = !document.hidden;
   let mediaReady = false;
   let mediaHands = null;
   let mediaCamera = null;
+  let videoTrack = null;
 
   // 手势防抖
   let pendingMode = 'idle';
@@ -209,6 +211,8 @@
   }
 
   function showError(message) {
+    cleanup();
+    elLoader?.classList.add('hidden');
     if (elErrorOverlay && elErrorMessage) {
       elErrorMessage.textContent = message;
       elErrorOverlay.hidden = false;
@@ -219,7 +223,6 @@
   function handleUnexpectedError(error) {
     console.error('[GestureOS] Unexpected runtime error:', error);
     showError(GENERIC_RUNTIME_ERROR);
-    elLoader?.classList.add('hidden');
   }
 
   function onUnhandledRejection(event) {
@@ -1168,6 +1171,7 @@
   }
 
   function tick(ts) {
+    if (cleanedUp) return;
     rafId = requestAnimationFrame(tick);
     if (!pageVisible) {
       lastFrame = ts;
@@ -1239,25 +1243,21 @@
     if (elPCount) elPCount.textContent = `P: ${particles.length} | S: ${S.count}`;
   }
 
-  function onResults(results) {
-    const hands = results.multiHandLandmarks;
-    if (!hands || hands.length === 0) {
-      handVisible = false;
-      if (mode !== 'idle') {
-        mode = 'idle';
-        onModeChange('idle');
-      }
-      setStatus(STATUS_SCANNING);
-      return;
+  function resetTracking() {
+    handVisible = false;
+    pendingMode = 'idle';
+    modeHoldTimer = 0;
+    if (mode !== 'idle') {
+      mode = 'idle';
+      onModeChange('idle');
     }
+  }
 
-    const lm = hands[0];
+  function onResults(results) {
+    if (cleanedUp || !pageVisible || discardFrame) return;
+    const lm = results?.multiHandLandmarks?.[0];
     if (!isValidLandmarks(lm)) {
-      handVisible = false;
-      if (mode !== 'idle') {
-        mode = 'idle';
-        onModeChange('idle');
-      }
+      resetTracking();
       setStatus(STATUS_SCANNING);
       return;
     }
@@ -1292,6 +1292,16 @@
 
   function onVisibilityChange() {
     pageVisible = !document.hidden;
+    if (!pageVisible) {
+      // The current send may finish after the tab has already become visible again.
+      if (inferBusy) discardFrame = true;
+      resetTracking();
+    } else {
+      // Exclude time spent in the background from animation and quality sampling.
+      lastFrame = performance.now();
+      fpsTimer = lastFrame;
+      fpsFrames = 0;
+    }
     if (!mediaReady) return;
     if (!pageVisible) {
       setStatus(STATUS_PAUSED);
@@ -1304,16 +1314,18 @@
     }
   }
 
+  function onTrackEnded() {
+    if (!cleanedUp) showError('Camera stream ended. Check your camera and retry.');
+  }
+
   async function initMediaPipe() {
     if (!canUseCameraContext(window.isSecureContext, location.hostname)) {
       showError('Camera access requires HTTPS or localhost.');
-      elLoader?.classList.add('hidden');
       return;
     }
 
     if (typeof Hands === 'undefined' || typeof Camera === 'undefined') {
       showError('MediaPipe resources failed to load. Check network and refresh.');
-      elLoader?.classList.add('hidden');
       return;
     }
 
@@ -1336,33 +1348,37 @@
       showError(
         'Hand tracking model failed to initialize. Try refreshing or using a different browser.'
       );
-      elLoader?.classList.add('hidden');
       return;
     }
 
     let inferErrors = 0;
     const MAX_INFER_ERRORS = 10;
 
-    mediaCamera = new Camera(video, {
+    const cameraOptions = {
       onFrame: async () => {
-        if (!pageVisible) return;
-        if (!mediaHands) return;
+        if (cleanedUp || !pageVisible || !mediaHands) return;
         const now = performance.now();
         if (inferBusy || now - lastInferAt < INFER_INTERVAL_MS) return;
         inferBusy = true;
+        discardFrame = false;
         lastInferAt = now;
         try {
           await mediaHands.send({ image: video });
           inferErrors = 0;
         } catch (err) {
+          if (cleanedUp || !pageVisible || discardFrame) return;
+          discardFrame = true;
+          resetTracking();
           inferErrors++;
           console.warn(
             `[GestureOS] Inference error (${inferErrors}/${MAX_INFER_ERRORS}):`,
-            err.message
+            err?.message ?? err
           );
           if (inferErrors >= MAX_INFER_ERRORS) {
             setStatus('Inference unstable – retrying…');
             inferErrors = 0;
+          } else {
+            setStatus(STATUS_SCANNING);
           }
         } finally {
           inferBusy = false;
@@ -1370,18 +1386,34 @@
       },
       width: CAMERA_WIDTH,
       height: CAMERA_HEIGHT,
-    });
+    };
 
+    let camera;
     try {
-      await mediaCamera.start();
+      camera = new Camera(video, cameraOptions);
+      mediaCamera = camera;
+      await camera.start();
+      // Permission may arrive after pagehide, when cleanup has already run.
+      if (cleanedUp) {
+        stopCamera(camera);
+        return;
+      }
+      videoTrack = video.srcObject?.getVideoTracks?.()[0] ?? null;
+      if (videoTrack?.readyState === 'ended') {
+        onTrackEnded();
+        return;
+      }
+      videoTrack?.addEventListener?.('ended', onTrackEnded, { once: true });
       mediaReady = true;
-      setStatus(STATUS_ONLINE);
+      setStatus(pageVisible ? STATUS_ONLINE : STATUS_PAUSED);
       elLoader?.classList.add('hidden');
     } catch (err) {
       console.error(err);
-      const msg = getCameraErrorMessage(err);
-      showError(msg);
-      elLoader?.classList.add('hidden');
+      if (cleanedUp) {
+        stopCamera(camera);
+        return;
+      }
+      showError(getCameraErrorMessage(err));
     }
   }
 
@@ -1396,33 +1428,49 @@
     if (cleanedUp) return;
     cleanedUp = true;
 
-    if (rafId) cancelAnimationFrame(rafId);
+    resetTracking();
+    if (rafId !== null) cancelAnimationFrame(rafId);
+    videoTrack?.removeEventListener?.('ended', onTrackEnded);
+    videoTrack = null;
     document.removeEventListener('visibilitychange', onVisibilityChange);
     window.removeEventListener('resize', resize);
     window.removeEventListener('error', onWindowError);
     window.removeEventListener('unhandledrejection', onUnhandledRejection);
 
+    stopCamera(mediaCamera);
     try {
-      mediaCamera?.stop?.();
+      Promise.resolve(mediaHands?.close?.()).catch(warnClose);
     } catch (err) {
-      console.warn('[GestureOS] Failed to stop camera instance:', err);
-    }
-
-    try {
-      mediaHands?.close?.();
-    } catch (err) {
-      console.warn('[GestureOS] Failed to close hands instance:', err);
+      warnClose(err);
     }
     mediaCamera = null;
     mediaHands = null;
+  }
 
+  function warnClose(err) {
+    console.warn('[GestureOS] Failed to release media:', err);
+  }
+
+  function stopCamera(camera) {
     const stream = video.srcObject;
-    if (stream && typeof stream.getTracks === 'function') {
-      stream.getTracks().forEach((track) => track.stop());
+    try {
+      Promise.resolve(camera?.stop?.()).catch(warnClose);
+    } catch (err) {
+      warnClose(err);
+    }
+    for (const track of stream?.getTracks?.() ?? []) {
+      try {
+        if (track.readyState !== 'ended') track.stop();
+      } catch (err) {
+        warnClose(err);
+      }
     }
     video.srcObject = null;
   }
-  window.addEventListener('beforeunload', cleanup, { once: true });
+
+  window.addEventListener('pageshow', (event) => {
+    if (event.persisted && cleanedUp) window.location.reload();
+  });
   window.addEventListener('pagehide', cleanup, { once: true });
 
   document.addEventListener('visibilitychange', onVisibilityChange);
