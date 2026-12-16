@@ -11,8 +11,9 @@ function scene(start = async () => {}, send = async () => {}) {
   const canvas = { style: {}, getContext: () => ctx };
   const video = {};
   const status = {};
+  const fps = {};
   const gesture = { style: {}, setAttribute() {} };
-  const elements = { camera: video, fx: canvas, status, gesture };
+  const elements = { camera: video, fx: canvas, status, fps, gesture };
   Object.assign(document, {
     createElement: () => canvas,
     getElementById: (id) => elements[id],
@@ -25,13 +26,17 @@ function scene(start = async () => {}, send = async () => {}) {
   let cancelled = 0;
   let now = 0;
   let onFrame;
+  let tick;
   const context = vm.createContext({
     window: browser,
     document,
     setTimeout() {},
     location: { hostname: 'localhost' },
     performance: { now: () => now },
-    requestAnimationFrame: () => 0,
+    requestAnimationFrame(callback) {
+      tick = callback;
+      return 0;
+    },
     cancelAnimationFrame() {
       cancelled++;
     },
@@ -79,7 +84,13 @@ function scene(start = async () => {}, send = async () => {}) {
       return onFrame();
     },
     hide: () => browser.dispatchEvent(new Event('pagehide')),
-    visible(value) {
+    fps,
+    render(elapsed) {
+      now += elapsed;
+      tick(now);
+    },
+    visible(value, elapsed = 0) {
+      now += elapsed;
       document.hidden = !value;
       document.dispatchEvent(new Event('visibilitychange'));
     },
@@ -117,6 +128,25 @@ test('hidden tabs discard in-flight results and require a fresh hold', async () 
   app.visible(true);
   app.result(frame);
   assert.equal(app.gesture.textContent, 'IDLE');
+});
+
+test('resuming a tab measures FPS from visible frames only', async () => {
+  const app = scene();
+  await flush();
+  for (let i = 0; i < 35; i++) app.render(20);
+  assert.equal(app.fps.textContent, '50 FPS');
+
+  app.visible(false);
+  app.visible(true, 10000);
+  app.render(20);
+  assert.equal(app.fps.textContent, '50 FPS');
+  assert.match(app.status.textContent, /Scanning/);
+
+  for (let i = 1; i < 25; i++) app.render(20);
+  assert.equal(app.fps.textContent, '50 FPS');
+  for (let i = 0; i < 10; i++) app.render(50);
+  assert.equal(app.fps.textContent, '20 FPS');
+  assert.match(app.status.textContent, /Low-latency/);
 });
 
 test('an inference started before hiding cannot count toward a hold after resuming', async () => {

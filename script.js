@@ -1296,6 +1296,11 @@
       // The current send may finish after the tab has already become visible again.
       if (inferBusy) discardFrame = true;
       resetTracking();
+    } else {
+      // Exclude time spent in the background from animation and quality sampling.
+      lastFrame = performance.now();
+      fpsTimer = lastFrame;
+      fpsFrames = 0;
     }
     if (!mediaReady) return;
     if (!pageVisible) {
